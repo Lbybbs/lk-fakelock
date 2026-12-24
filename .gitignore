@@ -1,0 +1,7 @@
+# 构建产物与本地临时文件
+dist/
+__pycache__/
+*.pyc
+*.img
+*.img.txt
+.DS_Store
