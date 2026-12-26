@@ -16,6 +16,7 @@
 python3 patch_fakelock.py lk.img                   # 输出 lk_fakelock.img
 python3 patch_fakelock.py lk.img --check           # 只体检，不写文件
 python3 patch_fakelock.py lk.img --only lock,wp    # 只做部分类别
+python3 patch_fakelock.py lk.img --only lock,orange,wp,deep   # 连 deep 一起（不推荐）
 python3 patch_fakelock.py lk.img --verify ref.img  # 与参照镜像逐字节比对
 ```
 
@@ -32,14 +33,25 @@ python3 patch_fakelock.py lk.img --verify ref.img  # 与参照镜像逐字节比
 | 5 | lock | `cmp wN,#0; csel wD,wA,wB,eq; mov x0,xR; bl` | `csel` → `mov wD,wA` |
 | 6 | lock | `cmp wN,#3; cset wM; str wM,[xK]` | 函数头 → `mov w8,#1; str w8,[x0]; mov w0,#0; ret` |
 | 7 | orange | `cmp wN,#2; b.cond`（状态来自全局变量、前面有 `cmp #1`） | `b.cond` → 同目标 `b` |
-| 8 | wp | `and #0xff; cmp #4; b.eq; cmp #1; b.ne; adrp`（sec_write_protect_flow 闸门） | `b.ne` → `nop` |
+| 8 | wp | `and #0xff; cmp #4; b.eq; cmp #1; b.ne; adrp`（sec_write_protect_flow 闸门）<br>附加反证：候选函数里不能出现 `CCCI` 日志 | `b.ne` → `nop` |
 | 9 | wp | ioctl 函数内 `ldr wN,[sp,#X]; cbz wN` | `ldr` → `mov wN,#1` |
 | 10 | wp | `mov w0,#0x120 … movk #0xc200` 之间的 `ldr w2` | → `mov w2,#0` |
 | 11 | deep | `bti c; mov w3,w0; cmp w0,#2; b.lo` | `b.lo` → 同目标 `b` |
-| 12 | deep | `bl2_ext` 内 `stp; mov x29,sp; bl; bl; and w0,w0,#1` | 打桩第 2 个 `bl` 目标返回 0 |
+| 12 | deep | `bl2_ext` 内 `stp; mov x29,sp; bl; bl; and w0,w0,#1` | 打桩第 2 个 `bl` 目标返回 0（**规则最虚，默认不做**） |
 
 每个补丁点都同时识别「待补」和「已补」两种形态：**已经打过补丁的镜像会全部报「已存在」、改写 0 字节**，
 重复运行安全，不会因为补丁点消失而跑去找别的函数乱打。
+
+## 严格性（v1.2.0 起）
+
+宁可少打，也不乱打：
+
+- **wp 加反证**：这个指令形状在别的固件里会被 CCCI trace 函数撞上（OPPO Pad 3 实测）。现在要求
+  候选函数紧邻的字符串不是 CCCI 那一带、函数体里也不出现 `CCCI`，否则视为误报跳过。
+- **命中多处就中止**：同一个补丁点如果出现不止一个可信候选，脚本直接报错退出，不替你选。
+- **deep 默认不做**：bl2 打桩完全靠指令形状，最容易误伤；`--only` 不写就不执行。
+- **安卓端更保守**：菜单 `5` 现在等价 `1+2`（伪装回锁 + 去黄字）；`3`（恢复写入）/`4`（深刷）
+  需要单独输入，且会提示建议用 PC 端 Python 版（有严格校验）。
 
 ## 验证
 
@@ -47,8 +59,8 @@ python3 patch_fakelock.py lk.img --verify ref.img  # 与参照镜像逐字节比
 
 | 输入镜像 | 补丁点 | 与参照比对 |
 |---|---|---|
-| `oneplus ACE6Ultra 原厂.img`（buildA） | 12 处 / 67 字节 | ✅ 逐字节一致（参照：设备当前 lk.img） |
-| `一加_Ace_6_至尊版_17.0.2.300_lk.img` | 12 处 / 67 字节 | ✅ 逐字节一致（参照：lk_a.img） |
+| `oneplus ACE6Ultra 原厂.img`（buildA） | 13 处 / 71 字节 | 与 `设备当前 lk.img` 相比只差 wp 的 4 字节（那份参照镜像没打 wp），其余一致 |
+| `一加_Ace_6_至尊版_17.0.2.300_lk.img` | 12 处 / 67 字节 | ✅ 逐字节一致（参照：lk_a / lk_b_patched.img） |
 | `OPPO_Find_X9_Pro_17.0.2.301_lk.img` | **13 处 / 71 字节** | ✅ 逐字节一致（参照：实机可用的「伪回锁+恢复写入」镜像 `d8fef103…`） |
 | `一加_Ace_5_至尊版_17.0.1.200_lk.img` | 9 处 / 55 字节 | 无参照；该构建无 csel 与槽位表结构，自动降级 |
 | 已打补丁的镜像 | 0 处 | ✅ 12 项全部识别为「已存在」 |

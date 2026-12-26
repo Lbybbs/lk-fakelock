@@ -59,6 +59,8 @@ MOV_W0_0 = 0x52800000
 STUB_RET0 = (MOV_W0_0, RET)
 STUB4 = (0x52800028, 0xB9000008, 0x52800000, 0xD65F03C0)
 
+# 默认只做「安全项」；deep（bl2 打桩）规则最虚，必须显式 --only 才做
+CATS_DEFAULT = ('lock', 'orange', 'wp')
 CATS = ('lock', 'orange', 'wp', 'deep')
 
 
@@ -237,6 +239,35 @@ def is_stub_ret0(d, off):
 
 def is_stub4(d, off):
     return all(u32(d, off + i * 4) == STUB4[i] for i in range(4))
+
+
+def find_all(d, needle):
+    """字符串在镜像里的所有偏移"""
+    out, i = [], 0
+    while True:
+        i = d.find(needle, i)
+        if i < 0:
+            return out
+        out.append(i)
+        i += 1
+
+
+def is_add_x_imm(w):
+    """add xD, xN, #imm"""
+    return (w & 0xFF800000) == 0x91000000
+
+
+def adrp_target(d, off):
+    """adrp 计算的页地址（不含镜像基址）"""
+    return (off & ~0xFFF) + (adrp_imm(u32(d, off)) << 12)
+
+
+def has_incoming_ref(d, off, lo, hi):
+    """off 这个地址有没有人引用：bl 目标或 4/8 字节指针都算。"""
+    for a in range(lo, hi - 4, 4):
+        if is_bl(u32(d, a)) and bl_target(d, a) == off:
+            return True
+    return struct.pack('<I', off) in d or struct.pack('<Q', off) in d
 
 
 def find_head(d, off, back=0x1000):
@@ -533,32 +564,59 @@ class Patcher:
 
     # ---------- 写保护闸门（sec_write_protect_flow） ----------
     def r_wp_gate(self, lo, hi):
+        """指令形状 + 反证：候选函数里不能出现 CCCI 日志。
+
+        这个形状在别的固件里会被 CCCI trace 函数撞上（OPPO Pad 3 实测），
+        所以先按形状找，再把"函数里引用了 CCCI 字符串"的候选排除掉；
+        剩下如果不止一个，直接中止，绝不猜。
+        """
         d = self.d
-        for off in range(lo + 4, min(hi, len(d)) - 24, 4):
+        ccci = find_all(d, b'CCCI')
+        cands = []
+        for off in range(lo + 4, min(hi, len(d)) - 28, 4):
             w = u32(d, off)
             if (w & 0x7F800000) != 0x12000000:          # and wN, xM, #imm
                 continue
             rt = w & 0x1F
             c4, be, c1, gate = (u32(d, off + 4), u32(d, off + 8),
                                 u32(d, off + 12), u32(d, off + 16))
+            a, add = u32(d, off + 20), u32(d, off + 24)
             if not (is_cmp_w_imm(c4) and cmp_imm(c4) == 4 and cmp_rn(c4) == rt):
                 continue
             if not (is_bcond(be) and bcond_cond(be) == 0):
                 continue
             if not (is_cmp_w_imm(c1) and cmp_imm(c1) == 1 and cmp_rn(c1) == rt):
                 continue
-            if not is_adrp(u32(d, off + 20)):
+            if not (is_adrp(a) and is_add_x_imm(add)):
                 continue
-            g = off + 16
-            if gate == NOP:
-                self.ok('写保护闸门', f'{g:#x}: 已是 nop')
-                return
-            if not (is_bcond(gate) and bcond_cond(gate) == 1):
+            if gate != NOP and not (is_bcond(gate) and bcond_cond(gate) == 1):
                 continue
-            self.add(g, [NOP], '写保护闸门',
-                     f'{g:#x}: b.ne -> nop（sec_write_protect_flow 放行）')
-            return
-        self.no('写保护闸门', '未找到 and;cmp#4;b.eq;cmp#1;b.ne 结构（跳过）')
+
+            # 反证 1：紧跟的字符串落在 CCCI 那一带 → 这是 trace 日志函数，不是闸门
+            target = adrp_target(d, off + 20) + add_imm(add)
+            if any((target - c) % 0x1000 == 0 for c in ccci):
+                continue
+
+            # 反证 2：函数里出现 "CCCI" 字样也排除
+            head, _ = find_head(d, off)
+            body = d[(head if head is not None else off):off + 0x400]
+            if b'CCCI' in body:
+                continue
+
+            cands.append((off + 16, gate))
+
+        if len(cands) > 1:
+            raise SystemExit(
+                f'[-] 写保护闸门命中 {len(cands)} 处，为安全起见中止（不猜）。\n'
+                '    请把 lk.img 发给作者，确认后再打。')
+
+        if not cands:
+            self.no('写保护闸门', '未找到可信的闸门（跳过，不猜）')
+        elif cands[0][1] == NOP:
+            self.ok('写保护闸门', f'{cands[0][0]:#x}: 已是 nop')
+        else:
+            g = cands[0][0]
+            self.add(g, [NOP], '写保护闸门', f'{g:#x}: b.ne -> nop（放行写保护流程）')
 
     # ---------- 8/9. UFS 门控 ----------
     def r_ufs(self, lo, hi):
@@ -700,7 +758,7 @@ def main():
     ap.add_argument('image')
     ap.add_argument('-o', '--output', default='lk_fakelock.img')
     ap.add_argument('--check', action='store_true', help='只检测，不写文件')
-    ap.add_argument('--only', default=','.join(CATS),
+    ap.add_argument('--only', default=','.join(CATS_DEFAULT),
                     help='类别: lock,orange,wp,deep（逗号分隔，默认全部）')
     ap.add_argument('--verify', help='与参照镜像逐字节比对')
     args = ap.parse_args()

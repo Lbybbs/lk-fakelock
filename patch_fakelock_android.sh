@@ -31,7 +31,7 @@
 set -u
 
 APP_NAME="lk-fakelock"
-VERSION="1.1.0"
+VERSION="1.2.0"
 AUTHOR="Lbybbs（酷安 @Awa昴）"
 REPO_URL="https://github.com/Lbybbs/lk-fakelock"
 MANIFEST_URL="https://raw.githubusercontent.com/Lbybbs/lk-fakelock/main/SHA256SUMS"
@@ -131,15 +131,15 @@ if [ "$MENU_DONE" -eq 0 ]; then
     echo "请选择要修补的类别："
     echo "  [1] 伪装回锁    强制系统认为已回锁（verifiedbootstate = green）"
     echo "  [2] 去黄字警告  去掉 Orange 警告分支"
-    echo "  [3] 恢复写入    解除 UFS / 分区写保护，系统内可写当前槽 boot 类分区"
-    echo "  [4] 免授权深刷  槽位表边界放行 + bl2 安全校验打桩"
-    echo "  [5] 全部（推荐，等价 1+2+3+4）"
+    echo "  [3] 恢复写入    解除 UFS / 分区写保护（实验性：新机型可能打错函数，建议用 PC 版）"
+    echo "  [4] 免授权深刷  槽位表边界放行 + bl2 打桩（实验性，规则最虚，不随 5 默认执行）"
+    echo "  [5] 安全项（推荐，等价 1+2）"
     printf '请输入 1~5（可多选，如 1,3；直接回车 = 5）: '
     read -r CHOICE || CHOICE=""
     CHOICE=$(printf '%s' "$CHOICE" | tr -d ' \r')
     [ -n "$CHOICE" ] || CHOICE=5
     case "$CHOICE" in
-        *5*|all|ALL) ONLY="lock,orange,wp,deep" ;;
+        *5*|all|ALL) ONLY="lock,orange" ;;
         *)
             ONLY=""
             case "$CHOICE" in *1*) ONLY="lock" ;; esac
@@ -147,8 +147,8 @@ if [ "$MENU_DONE" -eq 0 ]; then
             case "$CHOICE" in *3*) ONLY="${ONLY:+$ONLY,}wp" ;; esac
             case "$CHOICE" in *4*) ONLY="${ONLY:+$ONLY,}deep" ;; esac
             if [ -z "$ONLY" ]; then
-                echo "[-] 输入无效，按「全部」执行"
-                ONLY="lock,orange,wp,deep"
+                echo "[-] 输入无效，按「安全项」执行"
+                ONLY="lock,orange"
             fi
             ;;
     esac
