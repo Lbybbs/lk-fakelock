@@ -22,8 +22,10 @@
                           mov w8,#1; str w8,[x0]; mov w0,#0; ret
   [orange] 去黄字
     7. orange 分发        cmp wN,#2; b.cond（状态来自全局变量）      ->  b.cond 改同目标 b
-  [wp]    去写保护（只保留 UFS ioctl 两条；旧的「闸门」规则已删除，见 README）
-    8. UFS 门控读         ioctl 函数内 ldr wN,[sp,#X]; cbz wN        ->  mov wN,#1
+  [wp]    去写保护
+    8. 写保护闸门         and;cmp#4;b.eq;cmp#1;b.ne;adrp                 ->  b.ne 改 nop
+                          （带 CCCI 反证 + 命中多处中止；Ace6 实机确认这条是必要的）
+    9. UFS 门控读         ioctl 函数内 ldr wN,[sp,#X]; cbz wN        ->  mov wN,#1
     9. ioctl 参数         mov w0,#0x120 … movk #0xc200; ldr w2      ->  mov w2,#0
   [deep]  免授权深刷
    10. 槽位表边界         bti c; mov w3,w0; cmp w0,#2; b.lo        ->  b.lo 改同目标 b
@@ -562,6 +564,60 @@ class Patcher:
         if not pend and not done:
             self.no('Orange 警告', '未找到 cmp wN,#2 的黄字门（跳过）')
 
+    # ---------- 写保护闸门（sec_write_protect_flow） ----------
+    def r_wp_gate(self, lo, hi):
+        """指令形状 + 反证 + 唯一性。
+
+        Ace6 实机反证：这条 nop 是写保护生效的必要补丁（删掉后用户态就写不了 boot）。
+        但同形状也会撞上 CCCI 日志函数（OPPO Pad 3 实测），所以：
+          - 候选函数紧邻字符串落在 CCCI 那带、或函数体里有 CCCI → 跳过；
+          - 命中多处 → 中止，不猜。
+        """
+        d = self.d
+        ccci = find_all(d, b'CCCI')
+        cands = []
+        for off in range(lo + 4, min(hi, len(d)) - 28, 4):
+            w = u32(d, off)
+            if (w & 0x7F800000) != 0x12000000:          # and wN, xM, #imm
+                continue
+            rt = w & 0x1F
+            c4, be, c1, gate = (u32(d, off + 4), u32(d, off + 8),
+                                u32(d, off + 12), u32(d, off + 16))
+            a, add = u32(d, off + 20), u32(d, off + 24)
+            if not (is_cmp_w_imm(c4) and cmp_imm(c4) == 4 and cmp_rn(c4) == rt):
+                continue
+            if not (is_bcond(be) and bcond_cond(be) == 0):
+                continue
+            if not (is_cmp_w_imm(c1) and cmp_imm(c1) == 1 and cmp_rn(c1) == rt):
+                continue
+            if not (is_adrp(a) and is_add_x_imm(add)):
+                continue
+            if gate != NOP and not (is_bcond(gate) and bcond_cond(gate) == 1):
+                continue
+
+            target = adrp_target(d, off + 20) + add_imm(add)
+            if any((target - c) % 0x1000 == 0 for c in ccci):
+                continue
+            head, _ = find_head(d, off)
+            body = d[(head if head is not None else off):off + 0x400]
+            if b'CCCI' in body:
+                continue
+
+            cands.append((off + 16, gate))
+
+        if len(cands) > 1:
+            raise SystemExit(
+                f'[-] 写保护闸门命中 {len(cands)} 处，为安全起见中止（不猜）。\n'
+                '    请把 lk.img 发给作者，确认后再打。')
+
+        if not cands:
+            self.no('写保护闸门', '未找到可信的闸门（跳过，不猜）')
+        elif cands[0][1] == NOP:
+            self.ok('写保护闸门', f'{cands[0][0]:#x}: 已是 nop')
+        else:
+            g = cands[0][0]
+            self.add(g, [NOP], '写保护闸门', f'{g:#x}: b.ne -> nop（放行写保护流程）')
+
     # ---------- 8/9. UFS 门控 ----------
     def r_ufs(self, lo, hi):
         d = self.d
@@ -688,9 +744,7 @@ class Patcher:
         if 'orange' in cats:
             self.r_orange(lk_off, lk_hi)
         if 'wp' in cats:
-            # 只留 UFS ioctl 这两条（0xC2000120 锚点硬）。
-            # 原来还有一条「and;cmp#4;b.eq;cmp#1;b.ne」的闸门规则，
-            # 29 张欧加镜像验证下来全部命中无关函数（i2c/charger/CCCI），已删除。
+            self.r_wp_gate(lk_off, lk_hi)
             self.r_ufs(lk_off, lk_hi)
         if 'deep' in cats:
             self.r_slot_bounds(lk_off, lk_hi)

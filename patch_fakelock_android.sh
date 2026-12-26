@@ -31,7 +31,7 @@
 set -u
 
 APP_NAME="lk-fakelock"
-VERSION="1.3.0"
+VERSION="1.3.1"
 AUTHOR="Lbybbs（酷安 @Awa昴）"
 REPO_URL="https://github.com/Lbybbs/lk-fakelock"
 MANIFEST_URL="https://raw.githubusercontent.com/Lbybbs/lk-fakelock/main/SHA256SUMS"
@@ -131,7 +131,7 @@ if [ "$MENU_DONE" -eq 0 ]; then
     echo "请选择要修补的类别："
     echo "  [1] 伪装回锁    强制系统认为已回锁（verifiedbootstate = green）"
     echo "  [2] 去黄字警告  去掉 Orange 警告分支"
-    echo "  [3] 恢复写入    解除 UFS 写保护（只动 0xC2000120 ioctl 两处）"
+    echo "  [3] 恢复写入    写保护闸门 + UFS ioctl（Ace6 实机验证有效）"
     echo "  [4] 免授权深刷  槽位表边界放行 + bl2 打桩（实验性，规则最虚，不随 5 默认执行）"
     echo "  [5] 安全项（推荐，等价 1+2）"
     printf '请输入 1~5（可多选，如 1,3；直接回车 = 5）: '
@@ -515,6 +515,24 @@ END {
 
     # ============ [wp] 写保护：只看 UFS ioctl（旧「闸门」规则已删） ============
     if (want_wp) {
+        got13=0
+        for (i=5;i<=n-5;i++) {
+            w=A[i]
+            if (hi(w,23)!=36) continue                 # and wN, xM, #imm
+            r=w%32
+            if (!(is_cmp(A[i+1]) && cimm(A[i+1])==4 && crn(A[i+1])==r)) continue
+            if (!(is_bcond(A[i+2]) && bc(A[i+2])==0)) continue
+            if (!(is_cmp(A[i+3]) && cimm(A[i+3])==1 && crn(A[i+3])==r)) continue
+            if (!is_adrp(A[i+5])) continue
+            g=i+4
+            if (A[g]==NOPV) { done("写保护闸门", sprintf("%x: 已是 nop", BASE+(g-1)*4)); got13=1; break }
+            if (is_bcond(A[g]) && bc(A[g])==1) {
+                emit(g, NOPV, "写保护闸门", sprintf("%x: b.ne -> nop（放行写保护流程）", BASE+(g-1)*4))
+                got13=1; break
+            }
+        }
+        if (!got13) miss("写保护闸门", "未找到 and;cmp#4;b.eq;cmp#1;b.ne 结构（跳过）")
+
         nc=0
         for (i=1;i<=n-9;i++) {
             w=A[i]
